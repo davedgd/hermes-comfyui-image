@@ -1,6 +1,6 @@
 name: comfyui-image
 kind: backend
-version: 1.0.0
+version: 1.1.0
 requires_hermes: ">=0.23.0"
 description: "Local ComfyUI image generation backend — routes Hermes image_generate to a ComfyUI server's native /prompt API (MOSS-Image SFT text-to-image workflow). Disclosure: sends the prompt to the configured ComfyUI endpoint only (/prompt, /history, /view) and saves the returned PNG to $HERMES_HOME/cache/generated/images/. No telemetry, no shell, no stored credentials."
 author: Hermes (local)
@@ -18,3 +18,38 @@ config_schema:
     default: "moss-image"
     label: "Default model id"
     description: "Model id used when the caller names none. The local workflow supports moss-image."
+  negative_prompt:
+    type: str
+    default: "nsfw, worst quality, bad anatomy, watermark, jpeg artifact"
+    label: "Negative prompt"
+    description: "Negative prompt text (empty = no negative prompt, the OpenMOSS default)."
+  steps:
+    type: int
+    default: 25
+    label: "Sampling steps"
+    description: "KSampler steps. 25 is the template default; OpenMOSS's official setting is 50."
+  cfg:
+    type: float
+    default: 2.5
+    label: "CFG scale"
+    description: "Classifier-free guidance. 2.5 is the template default; OpenMOSS's official setting is 3."
+  timeout_s:
+    type: int
+    default: 600
+    label: "Generation timeout (seconds)"
+    description: "How long to wait for ComfyUI to finish a prompt before returning a timeout error."
+  landscape_size:
+    type: str
+    default: "1360x768"
+    label: "Landscape size (WxH)"
+    description: "Output size for aspect_ratio=landscape. Multiples of 16, 0.25M-4M pixels; invalid values fall back to the default."
+  square_size:
+    type: str
+    default: "1024x1024"
+    label: "Square size (WxH)"
+    description: "Output size for aspect_ratio=square. Multiples of 16, 0.25M-4M pixels; invalid values fall back to the default."
+  portrait_size:
+    type: str
+    default: "768x1360"
+    label: "Portrait size (WxH)"
+    description: "Output size for aspect_ratio=portrait. Multiples of 16, 0.25M-4M pixels; invalid values fall back to the default."

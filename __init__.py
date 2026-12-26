@@ -11,10 +11,15 @@ the server:
     CLIPTextEncode positive/negative -> KSampler (er_sde / simple, 25 steps,
     cfg 2.5) -> VAEDecode -> SaveImage
 
-Configuration: Desktop Settings -> Plugins -> ComfyUI Image, or the env var
-``COMFYUI_IMAGE_BASE_URL``; default http://127.0.0.1:8188. The generated PNG
-is saved into ComfyUI's output folder by the workflow's SaveImage node and
-also cached under $HERMES_HOME/cache/generated/images/ by Hermes.
+Configuration: Desktop Settings -> Plugins -> ComfyUI Image (``plugin.yaml``
+``config_schema``): ``base_url``, ``default_model``, ``negative_prompt``,
+``steps``, ``cfg``, ``timeout_s``, and ``{landscape,square,portrait}_size``
+(``WxH``, multiples of 16, 0.25M-4M pixels; invalid values fall back to the
+defaults). The env var ``COMFYUI_IMAGE_BASE_URL`` is the fallback for
+``base_url`` and ``COMFYUI_IMAGE_TIMEOUT`` the fallback for ``timeout_s``.
+The generated PNG is saved into ComfyUI's output folder by the workflow's
+SaveImage node and also cached under $HERMES_HOME/cache/generated/images/ by
+Hermes.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -49,14 +55,19 @@ _UNET = "moss_image_sft_int8_convrot.safetensors"
 _CLIP = "qwen3.5_9b_w4a8_gptq.safetensors"
 _VAE = "flux2-vae_small.safetensors"
 _NEGATIVE = "nsfw, worst quality, bad anatomy, watermark, jpeg artifact"
-# The tool's aspect_ratio vocabulary is landscape/square/portrait; sizes are
-# multiples of 16 (EmptyFlux2LatentImage requirement).
-_ASPECT_TO_SIZE = {
-    "landscape": (1024, 576),
+_DEFAULT_STEPS = 25
+_DEFAULT_CFG = 2.5
+_DEFAULT_TIMEOUT_S = 600.0
+# The tool's aspect_ratio vocabulary is landscape/square/portrait. Default
+# sizes are ~1 MP, multiples of 16 (EmptyFlux2LatentImage requirement and the
+# MOSS-Image recommended 1M-2M pixel range); overridable via settings.
+_DEFAULT_SIZES = {
+    "landscape": (1360, 768),
     "square": (1024, 1024),
-    "portrait": (576, 1024),
+    "portrait": (768, 1360),
 }
-_TIMEOUT_S = float(os.environ.get("COMFYUI_IMAGE_TIMEOUT", "600") or 600)
+_MIN_PIXELS = 250_000  # MOSS-Image extrapolation floor (0.25M)
+_MAX_PIXELS = 4_000_000  # MOSS-Image extrapolation ceiling (4M)
 _MAX_IMAGE_BYTES = 25 * 1024 * 1024
 
 
@@ -85,6 +96,56 @@ def _default_model() -> str:
     return str(_settings().get("default_model") or _MODEL_ID).strip() or _MODEL_ID
 
 
+def _negative_prompt() -> str:
+    v = _settings().get("negative_prompt")
+    return _NEGATIVE if v is None else str(v)
+
+
+def _number_setting(key: str, default, minimum, cast):
+    try:
+        v = cast(_settings().get(key, default))
+    except (TypeError, ValueError):
+        return default
+    return v if v >= minimum else default
+
+
+def _timeout_s() -> float:
+    try:
+        v = float(_settings().get("timeout_s") or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    if v > 0:
+        return v
+    try:
+        env = float(os.environ.get("COMFYUI_IMAGE_TIMEOUT", "") or 0)
+    except ValueError:
+        env = 0.0
+    return env if env > 0 else _DEFAULT_TIMEOUT_S
+
+
+def _parse_size(value: Any, default: tuple) -> tuple:
+    """Parse a ``WxH`` size; fall back to *default* unless it is a valid
+    MOSS-Image/EmptyFlux2LatentImage size (multiples of 16, 0.25M-4M pixels)."""
+    m = re.fullmatch(r"\s*(\d+)\s*[x\u00d7*]\s*(\d+)\s*", str(value or ""))
+    if not m:
+        return default
+    w, h = int(m.group(1)), int(m.group(2))
+    if w <= 0 or h <= 0 or w % 16 or h % 16:
+        logger.warning("comfyui-image: invalid size %dx%d (not a multiple of 16); "
+                       "using %dx%d", w, h, *default)
+        return default
+    if not (_MIN_PIXELS <= w * h <= _MAX_PIXELS):
+        logger.warning("comfyui-image: size %dx%d outside MOSS-Image's 0.25M-4M "
+                       "pixel range; using %dx%d", w, h, *default)
+        return default
+    return w, h
+
+
+def _size_for(aspect: str) -> tuple:
+    default = _DEFAULT_SIZES.get(aspect, _DEFAULT_SIZES["square"])
+    return _parse_size(_settings().get(f"{aspect}_size"), default)
+
+
 def _installed_models(base: str) -> List[str]:
     try:
         import httpx
@@ -96,7 +157,8 @@ def _installed_models(base: str) -> List[str]:
         return []
 
 
-def _graph(prompt: str, width: int, height: int) -> Dict[str, Any]:
+def _graph(prompt: str, width: int, height: int, negative: str, steps: int,
+           cfg: float) -> Dict[str, Any]:
     """Flat API-format graph: MOSS-Image SFT text-to-image."""
     seed = int.from_bytes(uuid.uuid4().bytes[:4], "big") & 0x7FFFFFFF
     return {
@@ -108,12 +170,12 @@ def _graph(prompt: str, width: int, height: int) -> Dict[str, Any]:
         "4": {"class_type": "CLIPTextEncode", "inputs": {
             "clip": ["2", 0], "text": prompt}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {
-            "clip": ["2", 0], "text": _NEGATIVE}},
+            "clip": ["2", 0], "text": negative}},
         "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {
             "width": width, "height": height, "batch_size": 1}},
         "7": {"class_type": "KSampler", "inputs": {
             "model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0],
-            "latent_image": ["6", 0], "seed": seed, "steps": 25, "cfg": 2.5,
+            "latent_image": ["6", 0], "seed": seed, "steps": steps, "cfg": cfg,
             "sampler_name": "er_sde", "scheduler": "simple", "denoise": 1.0}},
         "8": {"class_type": "VAEDecode", "inputs": {
             "samples": ["7", 0], "vae": ["3", 0]}},
@@ -190,8 +252,14 @@ class ComfyUIImageGenProvider(ImageGenProvider):
                        f"{_MODEL_ID!r}"),
                 error_type="invalid_argument", model=model, **common)
         base = _base_url()
-        width, height = _ASPECT_TO_SIZE.get(aspect, (1024, 1024))
-        graph = _graph(prompt, width, height)
+        width, height = _size_for(aspect)
+        graph = _graph(
+            prompt, width, height,
+            negative=_negative_prompt(),
+            steps=_number_setting("steps", _DEFAULT_STEPS, 1, int),
+            cfg=_number_setting("cfg", _DEFAULT_CFG, 0.0, float),
+        )
+        timeout_s = _timeout_s()
         prompt_id = ""
         try:
             import httpx
@@ -208,7 +276,7 @@ class ComfyUIImageGenProvider(ImageGenProvider):
                     return error_response(
                         error=f"ComfyUI returned no prompt_id: {sub.text[:300]}",
                         error_type="api_error", model=_MODEL_ID, **common)
-                deadline = time.monotonic() + _TIMEOUT_S
+                deadline = time.monotonic() + timeout_s
                 entry: Optional[Dict[str, Any]] = None
                 while time.monotonic() < deadline:
                     time.sleep(1.0)
@@ -225,7 +293,7 @@ class ComfyUIImageGenProvider(ImageGenProvider):
                 if entry is None:
                     return error_response(
                         error=(f"ComfyUI did not finish prompt {prompt_id} "
-                               f"within {int(_TIMEOUT_S)}s"),
+                               f"within {int(timeout_s)}s"),
                         error_type="timeout", model=_MODEL_ID, **common)
                 status = entry.get("status") or {}
                 if status.get("status_str") == "error":
