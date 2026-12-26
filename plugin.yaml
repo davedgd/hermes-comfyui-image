@@ -1,0 +1,20 @@
+name: comfyui-image
+kind: backend
+version: 1.0.0
+requires_hermes: ">=0.23.0"
+description: "Local ComfyUI image generation backend — routes Hermes image_generate to a ComfyUI server's native /prompt API (MOSS-Image SFT text-to-image workflow). Disclosure: sends the prompt to the configured ComfyUI endpoint only (/prompt, /history, /view) and saves the returned PNG to $HERMES_HOME/cache/generated/images/. No telemetry, no shell, no stored credentials."
+author: Hermes (local)
+license: MIT
+python_dependencies:
+  - "httpx>=0.27,<1"
+config_schema:
+  base_url:
+    type: str
+    default: "http://127.0.0.1:8188"
+    label: "ComfyUI base URL"
+    description: "Base URL of the ComfyUI server (default http://127.0.0.1:8188). This is ComfyUI's own URL, not an OpenAI /v1 endpoint."
+  default_model:
+    type: str
+    default: "moss-image"
+    label: "Default model id"
+    description: "Model id used when the caller names none. The local workflow supports moss-image."
